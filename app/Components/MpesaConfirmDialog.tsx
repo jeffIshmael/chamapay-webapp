@@ -16,6 +16,11 @@ type Props = {
   error?: string;
   title?: string;
   subtitle?: string;
+  /** copy shown while `verifying` is true (e.g. while a fresh quote is fetched) */
+  verifyingTitle?: string;
+  verifyingSubtitle?: string;
+  /** heading of the error state */
+  errorTitle?: string;
   confirmLabel: string;
   onConfirm: () => void;
   confirmDisabled?: boolean;
@@ -57,6 +62,9 @@ export default function MpesaConfirmDialog({
   error,
   title = "Confirm Details",
   subtitle = "M-Pesa Verification",
+  verifyingTitle = "Verifying recipient information…",
+  verifyingSubtitle = "Checking phone registration status",
+  errorTitle = "Verification Failed",
   confirmLabel,
   onConfirm,
   confirmDisabled,
@@ -100,10 +108,10 @@ export default function MpesaConfirmDialog({
               <div className="flex flex-col items-center py-8">
                 <div className="h-7 w-7 rounded-full border-2 border-downy-600 border-t-transparent animate-spin mb-2.5" />
                 <p className="text-[13px] font-semibold text-downy-800">
-                  Verifying recipient information…
+                  {verifyingTitle}
                 </p>
                 <p className="text-[11px] text-gray-500 mt-1">
-                  Checking phone registration status
+                  {verifyingSubtitle}
                 </p>
               </div>
             ) : error ? (
@@ -113,9 +121,7 @@ export default function MpesaConfirmDialog({
                     !
                   </span>
                 </div>
-                <p className="text-sm font-bold text-red-600">
-                  Verification Failed
-                </p>
+                <p className="text-sm font-bold text-red-600">{errorTitle}</p>
                 <p className="text-xs text-gray-500 mt-1.5 px-2 leading-5">
                   {error}
                 </p>
@@ -134,12 +140,14 @@ export default function MpesaConfirmDialog({
                     <p className="text-[9px] font-bold text-gray-400 uppercase tracking-widest mb-2">
                       Recipient account
                     </p>
-                    <div className="flex items-center justify-between pb-2 mb-2 border-b border-gray-200/60">
-                      <span className="text-xs text-gray-500">Name</span>
-                      <span className="text-[13px] font-semibold text-gray-900 text-right max-w-[60%] truncate">
-                        {recipientName || "—"}
-                      </span>
-                    </div>
+                    {recipientName && (
+                      <div className="flex items-center justify-between pb-2 mb-2 border-b border-gray-200/60">
+                        <span className="text-xs text-gray-500">Name</span>
+                        <span className="text-[13px] font-semibold text-gray-900 text-right max-w-[60%] truncate">
+                          {recipientName}
+                        </span>
+                      </div>
+                    )}
                     <div className="flex items-center justify-between">
                       <span className="text-xs text-gray-500">Phone number</span>
                       <span className="text-[13px] font-semibold text-downy-700">

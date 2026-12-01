@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Dialog } from "@headlessui/react";
 import { FiX, FiCheck } from "react-icons/fi";
 import Image from "next/image";
@@ -10,7 +10,6 @@ import {
   elementPayOfframp,
   getOfframpQuote,
   pollPretiumPaymentStatus,
-  validatePhoneNumber,
   type OfframpQuote,
 } from "@/lib/pretiumService";
 import {
@@ -19,6 +18,7 @@ import {
   normalizeKenyaPhoneLocal,
 } from "@/lib/phoneUtils";
 import MpesaConfirmDialog from "./MpesaConfirmDialog";
+import PaymentProgress, { type ProgressStep } from "./PaymentProgress";
 import { useUser } from "@/context/UserContext";
 import { useRouter } from "next/navigation";
 import { withCommas, stripCommas } from "@/utils/amountInputUtils";
@@ -64,10 +64,15 @@ export default function WithdrawModal({
   const [phone, setPhone] = useState("");
   const [kes, setKes] = useState("");
   const [step, setStep] = useState<Step>("idle");
-  const [phase, setPhase] = useState("Starting withdrawal…");
+  // 0 = securing the funds (the request is in flight), 1 = paying out to M-Pesa (polling)
+  const [payStage, setPayStage] = useState<0 | 1>(0);
+  const [stageSecs, setStageSecs] = useState(0);
   const [showVerify, setShowVerify] = useState(false);
-  const [verifiedName, setVerifiedName] = useState("");
   const [verifyError, setVerifyError] = useState("");
+  // identifies the current withdrawal, so a withdrawal the user sent to the background can finish
+  // without touching the screen of a later one
+  const runRef = useRef(0);
+  const detachedRef = useRef<number | null>(null);
   const [receivedKes, setReceivedKes] = useState(0);
   const router = useRouter();
   const { needsKyc } = useUser();
@@ -94,8 +99,9 @@ export default function WithdrawModal({
 
   // Real Element Pay quote for the typed amount. It is still needed to get the binding
   // quoteId / expectedUsdc, but the fee and receive amounts shown here are the flat 2.5%.
-  // Fires ~700ms after the user stops typing; a changed phone number re-quotes too,
-  // because the server only reuses a quote that was made for the same number.
+  // Fires ~500ms after the user stops typing; a changed phone number re-quotes too,
+  // because the server only reuses a quote that was made for the same number. It only runs once the
+  // number and amount are valid, so the quote on screen is always one the server can accept as-is.
   const {
     quote,
     setQuote,
@@ -105,7 +111,7 @@ export default function WithdrawModal({
     token,
     // A real provider quote requires approved KYC. Unverified users only see the
     // indicative fallback rate and are sent to verification instead.
-    enabled: isOpen && !needsKyc && kesAmt > 0,
+    enabled: isOpen && !needsKyc && phoneOk && amountInRange,
     kesAmount: kesAmt,
     phoneLocal,
   });
@@ -116,9 +122,8 @@ export default function WithdrawModal({
     setPhone("");
     setKes("");
     setStep("idle");
-    setPhase("Starting withdrawal…");
+    setPayStage(0);
     setShowVerify(false);
-    setVerifiedName("");
     setVerifyError("");
     setQuote(null);
     setReceivedKes(0);
@@ -158,25 +163,20 @@ export default function WithdrawModal({
       return;
     }
 
+    setVerifyError("");
+    // The quote on screen is renewed in the background, so normally it is still fresh and the
+    // confirm dialog opens instantly with no network call.
+    if (quote && isQuoteFresh(quote)) {
+      setShowVerify(true);
+      return;
+    }
+
+    // Otherwise get a fresh one first (the dialog shows "refreshing" meanwhile)
     setShowVerify(true);
     setStep("verifying");
-    setVerifyError("");
-    setVerifiedName("");
     try {
       const local = `0${normalizeKenyaPhoneLocal(phone)}`;
-      // who we are paying (Pretium lookup) + the binding Element Pay quote, in parallel.
-      // If the quote already on screen still has time left, reuse it instead of re-quoting.
-      const [nameRes, q] = await Promise.all([
-        validatePhoneNumber(local, token),
-        quote && isQuoteFresh(quote)
-          ? Promise.resolve(quote)
-          : getOfframpQuote(token, kesAmt.toFixed(2), local),
-      ]);
-      if (!nameRes.success) {
-        setVerifyError(nameRes.error || "Could not verify number");
-        setStep("idle");
-        return;
-      }
+      const q = await getOfframpQuote(token, kesAmt.toFixed(2), local);
       if (!q.success) {
         setVerifyError(q.error || "Could not get a quote. Try again.");
         setStep("idle");
@@ -187,12 +187,10 @@ export default function WithdrawModal({
         setStep("idle");
         return;
       }
-      const details = nameRes.MobileDetails || nameRes.details || {};
-      setVerifiedName(details.public_name || details.publicName || "M-Pesa user");
       setQuote(q);
       setStep("idle");
     } catch {
-      setVerifyError("Verification failed");
+      setVerifyError("Could not get a quote. Try again.");
       setStep("idle");
     }
   };
@@ -201,7 +199,10 @@ export default function WithdrawModal({
     if (!token || !quote) return;
     setShowVerify(false);
     setStep("processing");
-    setPhase("Starting withdrawal…");
+    setPayStage(0);
+    const myRun = ++runRef.current;
+    detachedRef.current = null;
+    const detached = () => detachedRef.current === myRun;
     try {
       const local = `0${normalizeKenyaPhoneLocal(phone)}`;
       const res = await elementPayOfframp(token, {
@@ -223,19 +224,18 @@ export default function WithdrawModal({
         throw new Error(res.error || "Failed to start withdrawal");
       }
 
-      setPhase("Sending to M-Pesa…");
-      await pollPretiumPaymentStatus(
-        res.transactionCode,
-        token,
-        (status) => {
-          if (status === "processing") setPhase("Sending to M-Pesa…");
-        },
-        90,
-        2000,
-        "elementpay" // this order lives in Element Pay, whatever the on-ramp flag says
-      );
+      // funds are secured: from here the user is only waiting for M-Pesa
+      if (!detached()) setPayStage(1);
+      await pollPretiumPaymentStatus(res.transactionCode, token, () => {}, 90, 2000);
 
-      setReceivedKes(res.kes?.receive ?? receiveKes);
+      const paidKes = res.kes?.receive ?? receiveKes;
+      if (detached()) {
+        // the user already left the screen: tell them here instead
+        showToast(`KES ${fmtKes(paidKes)} sent to your M-Pesa`, "success");
+        onSuccess?.();
+        return;
+      }
+      setReceivedKes(paidKes);
       setStep("completed");
       onSuccess?.();
     } catch (e: unknown) {
@@ -245,6 +245,17 @@ export default function WithdrawModal({
         status?: string;
         details?: { message?: string };
       };
+      if (detached()) {
+        // finished (or failed) after the user went to the background: report it here and refresh
+        showToast(
+          err?.status === "timeout"
+            ? "Still processing. Your M-Pesa and balance will update shortly."
+            : err?.details?.message || err?.message || err?.error || "Withdrawal failed",
+          err?.status === "timeout" ? "warning" : "error"
+        );
+        onSuccess?.();
+        return;
+      }
       if (err?.status === "timeout") {
         // Not a failure: the payout is still moving and the server will finish it (webhook, polling
         // fallback, sweeper). Refresh the balance and let the user go instead of showing "failed".
@@ -269,6 +280,57 @@ export default function WithdrawModal({
       setTimeout(() => setStep("idle"), 1500);
     }
   };
+
+  // Let the user leave while M-Pesa finishes. The server completes the payout on its own (webhook +
+  // polling fallback); the poll started above keeps running and reports the result with a toast.
+  const continueInBackground = () => {
+    detachedRef.current = runRef.current;
+    showToast(
+      "We'll finish your withdrawal in the background. Your balance will update shortly.",
+      "warning"
+    );
+    onSuccess?.();
+    reset();
+    onClose();
+  };
+
+  // seconds in the current stage, to show a reassuring hint when something is slow
+  useEffect(() => {
+    setStageSecs(0);
+    if (step !== "processing") return;
+    const t = setInterval(() => setStageSecs((n) => n + 1), 1000);
+    return () => clearInterval(t);
+  }, [step, payStage]);
+
+  // a reload while the request is in flight could leave a half-started withdrawal
+  useEffect(() => {
+    if (step !== "processing" || payStage !== 0) return;
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [step, payStage]);
+
+  const withdrawSteps: ProgressStep[] = [
+    {
+      label: "Securing your funds",
+      detail: "Locking your rate and reserving the USDC",
+      expectedSeconds: 8,
+    },
+    {
+      label: "Sending to M-Pesa",
+      detail: `KES ${fmtKes(receiveKes)} to ${formatPhoneDisplay(phone)}`,
+      expectedSeconds: 20,
+    },
+  ];
+  const slowHint =
+    payStage === 0 && stageSecs >= 8
+      ? "Securing your funds is taking a little longer than usual. Please keep this screen open and don't start another withdrawal."
+      : payStage === 1 && stageSecs >= 25
+        ? "M-Pesa is taking a little longer than usual. You can leave this screen: we'll finish the payout and update your balance."
+        : null;
 
   const goVerify = () => {
     reset();
@@ -329,8 +391,7 @@ export default function WithdrawModal({
                   Withdrawal successful
                 </p>
                 <p className="text-[12px] text-gray-500 mt-1">
-                  KES {fmtKes(receivedKes)} sent to{" "}
-                  {verifiedName || formatPhoneDisplay(phone)}
+                  KES {fmtKes(receivedKes)} sent to {formatPhoneDisplay(phone)}
                 </p>
                 <button
                   type="button"
@@ -454,27 +515,29 @@ export default function WithdrawModal({
                 )}
 
                 {step === "processing" ? (
-                  <div className="bg-white rounded-2xl border border-downy-100 p-5 text-center">
-                    <div className="h-12 w-12 mx-auto mb-3 rounded-full border-[3px] border-downy-100 border-t-downy-600 animate-spin" />
-                    <p className="text-[14px] font-bold text-gray-900">{phase}</p>
-                    <p className="text-[12px] text-gray-500 mt-1.5">
-                      {verifiedName
-                        ? `Sending to ${verifiedName}`
-                        : `Sending to ${formatPhoneDisplay(phone)}`}
-                    </p>
-                    {quote && (
-                      <div className="mt-4 rounded-xl bg-downy-50 px-3 py-2.5">
-                        <p className="text-[12px] text-gray-500">You receive</p>
-                        <p className="text-[15px] font-bold text-gray-900">
-                          KES {fmtKes(receiveKes)}
+                  <PaymentProgress
+                    title={payStage === 0 ? "Starting your withdrawal…" : "Sending to M-Pesa…"}
+                    subtitle={`KES ${fmtKes(receiveKes)} to ${formatPhoneDisplay(phone)}`}
+                    steps={withdrawSteps}
+                    activeIndex={payStage}
+                    hint={slowHint}
+                    showTimer
+                    footer={
+                      payStage === 1 && stageSecs >= 20 ? (
+                        <button
+                          type="button"
+                          onClick={continueInBackground}
+                          className="mt-3 w-full rounded-xl border border-downy-200 py-2.5 text-[12px] font-semibold text-downy-700"
+                        >
+                          Continue in background
+                        </button>
+                      ) : (
+                        <p className="mt-3 text-center text-[11px] text-gray-400">
+                          Please keep this screen open while the transfer is processed.
                         </p>
-                      </div>
-                    )}
-                    <p className="text-[11px] text-gray-400 mt-3">
-                      Please keep this screen open while the transfer is
-                      processed.
-                    </p>
-                  </div>
+                      )
+                    }
+                  />
                 ) : (
                   <button
                     type="button"
@@ -491,6 +554,11 @@ export default function WithdrawModal({
                     {needsKyc ? (
                       <span className="inline-flex items-center justify-center gap-1.5 underline underline-offset-2">
                         Verify details to withdraw
+                      </span>
+                    ) : quoteLoading && phoneOk && amountInRange ? (
+                      <span className="inline-flex items-center justify-center gap-2">
+                        <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-white/70 border-t-transparent motion-reduce:animate-none" />
+                        Getting your rate…
                       </span>
                     ) : (
                       "Continue"
@@ -512,8 +580,10 @@ export default function WithdrawModal({
         verifying={step === "verifying"}
         error={verifyError || undefined}
         title="Confirm Details"
-        subtitle="M-Pesa Cashout Verification"
-        recipientName={verifiedName}
+        subtitle="M-Pesa Cashout"
+        verifyingTitle="Refreshing your rate…"
+        verifyingSubtitle="Getting the latest quote"
+        errorTitle="Couldn't confirm"
         phoneDisplay={formatPhoneDisplay(phone)}
         rows={
           quote
@@ -548,7 +618,7 @@ export default function WithdrawModal({
         notice="The amount you receive is locked for this confirmation. You'll see a success message once M-Pesa has been paid."
         confirmLabel="Confirm Cashout"
         onConfirm={confirmWithdraw}
-        confirmDisabled={!verifiedName || Boolean(verifyError) || !quote}
+        confirmDisabled={Boolean(verifyError) || !quote}
       />
     </Dialog>
   );

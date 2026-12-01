@@ -17,6 +17,8 @@ import { useFormattedBalance } from "@/lib/useFormattedBalance";
 import { useUser } from "@/context/UserContext";
 import { useRouter } from "next/navigation";
 import { withCommas, stripCommas } from "@/utils/amountInputUtils";
+import { useOnrampQuote, isOnrampQuoteFresh } from "@/hooks/useOnrampQuote";
+import PaymentProgress, { type ProgressStep } from "./PaymentProgress";
 
 type Step =
   | "idle"
@@ -71,7 +73,7 @@ export default function ChamaMpesaPay({
   isLoading: boolean;
   setIsLoading: (v: boolean) => void;
   isMoonwellDeposit?: boolean;
-  /** When set, Pretium credits this Save-for-Goal pool after release */
+  /** When set, this Save-for-Goal pool is credited after release */
   goalId?: number;
 }) {
   const { token, isAuthenticated } = useAuth();
@@ -131,6 +133,63 @@ export default function ChamaMpesaPay({
   const amountOk = kesAmt >= MIN_KES && kesAmt <= MAX_KES;
   const canPay = phoneOk && amountOk && !busy && !isLoading;
 
+  // Pre-fetch the real quote while the user fills the form. Tapping Pay then accepts it straight away
+  // instead of quoting (and waiting ~2s) first, which is what makes the M-Pesa prompt arrive sooner.
+  const { quote: onrampQuote } = useOnrampQuote({
+    token,
+    enabled: !!token && !needsKyc && phoneOk && amountOk && !busy && !isLoading,
+    kesAmount: kesCharged,
+    phoneLocal: phoneOk ? toKenyaE164(phone) : "",
+  });
+
+  // seconds spent in the current step, used to show a reassuring hint when something is slow
+  const [stepSecs, setStepSecs] = useState(0);
+  useEffect(() => {
+    setStepSecs(0);
+    if (!processing) return;
+    const t = setInterval(() => setStepSecs((n) => n + 1), 1000);
+    return () => clearInterval(t);
+  }, [step, processing]);
+
+  // a reload while the request is being sent could leave an orphan M-Pesa prompt behind
+  useEffect(() => {
+    if (step !== "initiating") return;
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [step]);
+
+  const depositSteps: ProgressStep[] = [
+    {
+      label: "Sending M-Pesa prompt",
+      detail: `Contacting M-Pesa for ${phoneOk ? toKenyaE164(phone) : "your number"}`,
+      expectedSeconds: 3,
+    },
+    {
+      label: "Approve on your phone",
+      detail: "Enter your M-Pesa PIN when the prompt appears",
+      expectedSeconds: 25,
+    },
+    {
+      label: "Confirming payment",
+      detail: "Payment received. We're crediting it now.",
+      expectedSeconds: 12,
+    },
+  ];
+  const progressIndex =
+    step === "initiating" ? 0 : step === "waiting_for_pin" ? 1 : step === "processing" ? 2 : 3;
+  const slowHint =
+    step === "initiating" && stepSecs >= 6
+      ? "Taking a little longer than usual. Please keep this screen open and don't tap Pay again."
+      : step === "waiting_for_pin" && stepSecs >= 25
+        ? "Haven't seen the prompt yet? Make sure your phone is on and has network. Please don't pay again until this finishes."
+        : step === "processing" && stepSecs >= 20
+          ? "Your payment was received. Confirmation can take a little longer, so please keep this screen open."
+          : null;
+
   const goVerify = () => {
     onClose();
     router.push(KYC_ROUTE);
@@ -162,6 +221,13 @@ export default function ChamaMpesaPay({
     setStep("initiating");
     try {
       const kesWhole = Math.ceil(kesAmt);
+      // reuse the pre-fetched quote only if it is for exactly this amount and still has time left
+      const quoteId =
+        onrampQuote &&
+        onrampQuote.amountKes === kesWhole &&
+        isOnrampQuoteFresh(onrampQuote)
+          ? onrampQuote.quoteId
+          : undefined;
       const result = await pretiumOnramp(
         toKenyaE164(phone),
         kesWhole,
@@ -173,12 +239,13 @@ export default function ChamaMpesaPay({
         memberForId,
         isMoonwellDeposit,
         goalId,
+        quoteId,
       );
       if (!result.success) {
         if (result.code === "KYC_REQUIRED") {
           setStep("idle");
           showToast(
-            result.error || "Verify your identity to increase limits",
+            result.error || "Verify your identity to continue",
             "warning",
           );
           return;
@@ -388,49 +455,32 @@ export default function ChamaMpesaPay({
         )}
       </div>
 
-      {busy ? (
+      {step === "completed" ? (
         <div className="bg-white rounded-2xl border border-downy-100 p-5 text-center">
-          {step === "completed" ? (
-            <>
-              <div className="h-12 w-12 mx-auto mb-3 rounded-full bg-emerald-50 flex items-center justify-center">
-                <FiCheck className="text-emerald-500" size={26} />
-              </div>
-              <p className="text-[14px] font-bold text-gray-900">
-                Payment complete
-              </p>
-              <p className="text-[12px] text-gray-500 mt-1">
-                {formatBalance(usdcAmt)} paid to {chamaName}
-                {recipientName ? ` for ${recipientName}` : ""}
-              </p>
-            </>
-          ) : (
-            <>
-              <div className="h-10 w-10 mx-auto mb-2 rounded-full border-[3px] border-downy-100 border-t-downy-600 animate-spin" />
-              <p className="text-[14px] font-bold text-gray-900">
-                {step === "initiating" && "Sending M-Pesa prompt…"}
-                {step === "waiting_for_pin" && "Check your phone"}
-                {step === "processing" && "Confirming payment…"}
-              </p>
-              <p className="text-[12px] text-gray-500 mt-1.5">
-                {step === "initiating" &&
-                  `Sending a payment request to ${toKenyaE164(phone)}`}
-                {step === "waiting_for_pin" &&
-                  "An M-Pesa prompt has been sent. Enter your PIN to approve the payment."}
-                {step === "processing" &&
-                  "Your payment was received. We're completing it now."}
-              </p>
-              <div className="mt-4 rounded-xl bg-downy-50 px-3 py-2.5">
-                <p className="text-[12px] text-gray-500">Amount</p>
-                <p className="text-[15px] font-bold text-gray-900">
-                  {kesCharged.toLocaleString("en-KE")}{" "}
-                  <span className="text-[12px] font-semibold text-gray-600">
-                    KES
-                  </span>
-                </p>
-              </div>
-            </>
-          )}
+          <div className="h-12 w-12 mx-auto mb-3 rounded-full bg-emerald-50 flex items-center justify-center">
+            <FiCheck className="text-emerald-500" size={26} />
+          </div>
+          <p className="text-[14px] font-bold text-gray-900">Payment complete</p>
+          <p className="text-[12px] text-gray-500 mt-1">
+            {formatBalance(usdcAmt)} paid to {chamaName}
+            {recipientName ? ` for ${recipientName}` : ""}
+          </p>
         </div>
+      ) : processing ? (
+        <PaymentProgress
+          title={
+            step === "initiating"
+              ? "Sending M-Pesa prompt…"
+              : step === "waiting_for_pin"
+                ? "Check your phone"
+                : "Confirming payment…"
+          }
+          subtitle={`${kesCharged.toLocaleString("en-KE")} KES`}
+          steps={depositSteps}
+          activeIndex={progressIndex}
+          hint={slowHint}
+          showTimer={step === "waiting_for_pin"}
+        />
       ) : (
         <button
           type="button"

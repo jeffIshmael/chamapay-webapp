@@ -1,9 +1,8 @@
 import { serverUrl } from "@/lib/serverUrl";
-import { Console } from "console";
 
-const useElementPay = process.env.NEXT_PUBLIC_USE_ELEMENTPAY === "true";
-/** Exposed so the deposit screen only pre-fetches Element Pay quotes when Element Pay is in use. */
-export const USE_ELEMENTPAY = useElementPay;
+// Element Pay is the only payment provider. (This file keeps its old name so existing imports keep working.)
+/** @deprecated Always true now; kept so older imports do not break. */
+export const USE_ELEMENTPAY = true;
 
 export type CurrencyCode =
   | "KES"
@@ -25,13 +24,12 @@ export async function pretiumOnramp(
   memberForId?: number,
   isMoonwellDeposit?: boolean,
   goalId?: number,
-  // Element Pay only: a quote from getOnrampQuote for this exact amount + number. The server
-  // accepts it directly instead of creating (and waiting on) a new one. Ignored if invalid/expired.
+  // A quote from getOnrampQuote for this exact amount + number. The server accepts it directly
+  // instead of creating (and waiting on) a new one. Ignored if invalid/expired.
   quoteId?: string
 ) {
   try {
-    const url = useElementPay ? `${serverUrl}/elementpay/onramp` : `${serverUrl}/pretium/onramp`;
-    const response = await fetch(url, {
+    const response = await fetch(`${serverUrl}/elementpay/onramp`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -68,9 +66,10 @@ export async function pretiumOnramp(
   }
 }
 
-export async function getExchangeRate(currencyCode: CurrencyCode = "KES") {
+/** Platform rate (KES per 1 USDC) used to credit deposits. Public endpoint. */
+export async function getExchangeRate(_currencyCode: CurrencyCode = "KES") {
   try {
-    const response = await fetch(`${serverUrl}/pretium/quote/${currencyCode}`);
+    const response = await fetch(`${serverUrl}/elementpay/rate`);
     return await response.json();
   } catch {
     return { success: false, error: "Failed to get the exchange rate" };
@@ -80,13 +79,11 @@ export async function getExchangeRate(currencyCode: CurrencyCode = "KES") {
 export const checkPretiumPaymentStatus = async (
   transactionCode: string,
   token: string,
-  provider?: "elementpay" | "pretium" // default: follow NEXT_PUBLIC_USE_ELEMENTPAY (on-ramp behaviour unchanged)
+  _provider?: string // ignored: kept so older call sites still compile
 ) => {
   try {
-    const viaElementPay = provider ? provider === "elementpay" : useElementPay;
-    const url = viaElementPay ? `${serverUrl}/elementpay/status/${encodeURIComponent(transactionCode)}` : `${serverUrl}/pretium/status/${encodeURIComponent(transactionCode)}`;
     const response = await fetch(
-      url,
+      `${serverUrl}/elementpay/status/${encodeURIComponent(transactionCode)}`,
       {
         method: "GET",
         headers: { Authorization: `Bearer ${token}` },
@@ -98,79 +95,59 @@ export const checkPretiumPaymentStatus = async (
   }
 };
 
-export const pollPretiumPaymentStatus = async (
+/**
+ * Polls the order until it completes or fails.
+ * - the first ~15 checks run every second (most payments settle quickly, so the user sees it sooner)
+ *   and then every `interval` ms
+ * - checks never overlap: the next one is scheduled only after the previous one returns
+ * - a few bad responses in a row are tolerated instead of aborting a payment that may still complete
+ */
+export const pollPretiumPaymentStatus = (
   transactionCode: string,
   token: string,
   onStatusUpdate: (status: string, result?: unknown) => void,
-  maxAttempts = 90, // ~3 minutes
+  maxAttempts = 90,
   interval = 2000,
-  provider?: "elementpay" | "pretium"
+  _provider?: string // ignored: kept so older call sites still compile
 ): Promise<unknown> => {
+  const FAST_ATTEMPTS = 15;
+  const FAST_INTERVAL = Math.min(1000, interval);
   let attempts = 0;
   let failures = 0;
 
   return new Promise((resolve, reject) => {
-    const pollInterval = setInterval(async () => {
+    const tick = async () => {
       attempts++;
       try {
-        const result = await checkPretiumPaymentStatus(transactionCode, token, provider);
+        const result = await checkPretiumPaymentStatus(transactionCode, token);
 
         if (!result.success) {
-          // tolerate occasional bad responses instead of aborting a payment that may still complete
-          if (++failures >= 5) {
-            clearInterval(pollInterval);
-            reject(result);
+          if (++failures >= 5) return reject(result);
+        } else {
+          failures = 0;
+          const transactionStatus = result.details?.status?.toLowerCase() || "";
+          onStatusUpdate(transactionStatus, result);
+
+          if (transactionStatus === "completed" || transactionStatus === "complete") {
+            return resolve(result);
           }
-          return;
-        }
-        failures = 0;
-
-        const transactionStatus = result.details?.status?.toLowerCase() || "";
-        onStatusUpdate(transactionStatus, result);
-
-        if (transactionStatus === "completed" || transactionStatus === "complete") {
-          clearInterval(pollInterval);
-          resolve(result);
-          return;
-        }
-
-        if (["failed", "cancelled", "timeout", "expired"].includes(transactionStatus)) {
-          clearInterval(pollInterval);
-          reject(result);
-          return;
-        }
-
-        if (attempts >= maxAttempts) {
-          clearInterval(pollInterval);
-          reject({ success: false, status: "timeout", error: "Payment verification timed out" });
+          if (["failed", "cancelled", "timeout", "expired"].includes(transactionStatus)) {
+            return reject(result);
+          }
         }
       } catch (error) {
-        if (++failures >= 5) {
-          clearInterval(pollInterval);
-          reject(error);
-        }
+        if (++failures >= 5) return reject(error);
       }
-    }, interval);
+
+      if (attempts >= maxAttempts) {
+        return reject({ success: false, status: "timeout", error: "Payment verification timed out" });
+      }
+      setTimeout(tick, attempts < FAST_ATTEMPTS ? FAST_INTERVAL : interval);
+    };
+
+    setTimeout(tick, FAST_INTERVAL);
   });
 };
-
-export async function validatePhoneNumber(
-  shortcode: string,
-  token: string,
-) {
-  try {
-    const response = await fetch(`${serverUrl}/pretium/verify?phoneNo=${shortcode}`, {
-      method: "GET",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      }
-    });
-    return await response.json();
-  } catch {
-    return { success: false, error: "Failed to verify mobile network" };
-  }
-}
 
 export function extractTransactionCode(response: {
   transactionCode?: string;
@@ -181,39 +158,6 @@ export function extractTransactionCode(response: {
     response.result?.transaction_code ||
     response.result?.transactionCode
   );
-}
-
-export async function disburseToMobileNumber(
-  currencyCode: CurrencyCode,
-  mobileNetwork: string,
-  shortCode: string,
-  amount: string,
-  usdcAmount: string,
-  exchangeRate: string,
-  amountFee: string,
-  token: string
-) {
-  try {
-    const response = await fetch(`${serverUrl}/pretium/mobileOfframp`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        currencyCode,
-        mobileNetwork,
-        shortCode,
-        usdcAmount,
-        exchangeRate,
-        amount,
-        amountFee,
-      }),
-    });
-    return await response.json();
-  } catch {
-    return { success: false, error: "Failed to transfer to mobile network" };
-  }
 }
 
 // ---------------------------------------------------------------------------
